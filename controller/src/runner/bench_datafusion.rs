@@ -244,7 +244,7 @@ pub async fn run(config: &RunnerConfig, poster: &CommentPoster) -> Result<()> {
                 ));
             }
             info!("** Setting up data for criterion bench {bench} **");
-            setup_criterion_data(bench, &branch_dir, &base_dir).await;
+            setup_criterion_data(bench, &branch_dir, &base_dir).await?;
 
             info!("** Running {bench} baseline (criterion) **");
             match run_criterion_side(
@@ -290,7 +290,7 @@ pub async fn run(config: &RunnerConfig, poster: &CommentPoster) -> Result<()> {
         }
 
         info!("** Creating data if needed for {bench} **");
-        cache_data(bench, &bench_dir_str).await;
+        cache_data(bench, &bench_dir_str).await?;
 
         let base = ShellSide {
             label: "base",
@@ -779,17 +779,17 @@ fn required_datasets(bench_name: &str) -> &'static [&'static str] {
 
 /// Generate the data a Criterion bench needs, once in the branch checkout, and
 /// symlink it into the base checkout so both sides share the same inputs.
-async fn setup_criterion_data(bench: &str, branch_dir: &Path, base_dir: &Path) {
+async fn setup_criterion_data(bench: &str, branch_dir: &Path, base_dir: &Path) -> Result<()> {
     let datasets = required_datasets(bench);
     if datasets.is_empty() {
-        return;
+        return Ok(());
     }
 
     let branch_benchmarks = branch_dir.join("benchmarks");
     let bench_dir_str = branch_benchmarks.to_string_lossy().to_string();
     for dataset in datasets {
         info!("Setting up data for {dataset}");
-        cache_data(dataset, &bench_dir_str).await;
+        cache_data(dataset, &bench_dir_str).await?;
     }
 
     let branch_data = branch_benchmarks.join("data");
@@ -798,6 +798,7 @@ async fn setup_criterion_data(bench: &str, branch_dir: &Path, base_dir: &Path) {
         info!("Symlinking benchmark data into base directory");
         let _ = tokio::fs::symlink(&branch_data, &base_data).await;
     }
+    Ok(())
 }
 
 /// Copy Criterion baselines from base into the branch target tree so a single
@@ -863,20 +864,35 @@ async fn copy_tpch_answers(bench_dir: &Path) {
     }
 }
 
-/// Run data generation with cache support via /scripts/cache_data.sh.
-async fn cache_data(bench: &str, bench_dir: &str) {
-    let cache_script = Path::new("/scripts/cache_data.sh");
-    if cache_script.exists() {
-        let _ = shell::run_command(
-            "/scripts/cache_data.sh",
-            &[bench, bench_dir],
-            Path::new(bench_dir),
+/// Where the runner image installs the cache-aware data generation wrapper.
+const CACHE_DATA_SCRIPT: &str = "/scripts/cache_data.sh";
+
+/// Generate `bench`'s data, from the cache when it has a copy, via
+/// [`CACHE_DATA_SCRIPT`].
+///
+/// A failure is returned, not logged and dropped: running queries on missing
+/// data fails later with a misleading query-level error (e.g.
+/// `SELECT COUNT(*) > 0 from lineitem` returning `false`).
+async fn cache_data(bench: &str, bench_dir: &str) -> Result<()> {
+    generate_data(Path::new(CACHE_DATA_SCRIPT), bench, Path::new(bench_dir)).await
+}
+
+/// [`cache_data`] with the wrapper's path injectable, for tests. Falls back to
+/// `bench.sh data` when the wrapper is absent (e.g. outside the runner image).
+async fn generate_data(cache_script: &Path, bench: &str, bench_dir: &Path) -> Result<()> {
+    let result = if cache_script.exists() {
+        shell::run_command(
+            &cache_script.to_string_lossy(),
+            &[bench, &bench_dir.to_string_lossy()],
+            bench_dir,
         )
-        .await;
+        .await
     } else {
-        // Fallback: run bench.sh data directly
-        let _ = shell::run_command("./bench.sh", &["data", bench], Path::new(bench_dir)).await;
-    }
+        shell::run_command("./bench.sh", &["data", bench], bench_dir).await
+    };
+    result
+        .map(drop)
+        .with_context(|| format!("data generation failed for {bench} (`bench.sh data {bench}`)"))
 }
 
 /// Build the resource usage section from collected stats.
@@ -1259,5 +1275,137 @@ mod tests {
                 "benchmark_runner"
             ]
         );
+    }
+
+    /// Write an executable script into `dir`.
+    fn write_script(dir: &Path, name: &str, body: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.join(name);
+        std::fs::write(&path, format!("#!/usr/bin/env bash\n{body}\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+
+    #[tokio::test]
+    async fn failed_wrapper_returns_error_naming_step_and_generator_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = write_script(
+            dir.path(),
+            "cache_data.sh",
+            "echo 'tpcgen-cli could not be found' >&2; exit 1",
+        );
+
+        let err = generate_data(&script, "tpch", dir.path())
+            .await
+            .expect_err("a failed data step must be an error");
+        let msg = format!("{err:#}");
+        assert!(msg.starts_with("data generation failed for tpch"), "{msg}");
+        assert!(msg.contains("tpcgen-cli could not be found"), "{msg}");
+    }
+
+    #[tokio::test]
+    async fn failed_bench_sh_fallback_returns_error_with_generator_output() {
+        let dir = tempfile::tempdir().unwrap();
+        write_script(
+            dir.path(),
+            "bench.sh",
+            "echo \"no generator for $2\" >&2; exit 1",
+        );
+        let missing_wrapper = dir.path().join("no-such-cache_data.sh");
+
+        let err = generate_data(&missing_wrapper, "tpch", dir.path())
+            .await
+            .expect_err("a failed bench.sh data must be an error");
+        assert!(format!("{err:#}").contains("no generator for tpch"));
+    }
+
+    #[tokio::test]
+    async fn successful_wrapper_returns_ok() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = write_script(dir.path(), "cache_data.sh", "echo \"Cache HIT: $1\"");
+
+        generate_data(&script, "tpch", dir.path()).await.unwrap();
+    }
+
+    /// What `bench.sh data` does for a name it has no branch for: print this
+    /// line (then usage) on stdout and exit 1.
+    const UNKNOWN_DATA_BENCH_SH: &str =
+        r#"echo "Error: unknown benchmark '$2' for data generation"; echo "usage..."; exit 1"#;
+
+    /// Outcome of one run of the real `runner/cache_data.sh`.
+    struct ScriptRun {
+        success: bool,
+        stdout: String,
+        /// `bench-cache` invocations, one per line (`download …`, `upload …`).
+        cache_calls: String,
+    }
+
+    /// Run `runner/cache_data.sh tpch <dir>` against a stub `bench.sh` with
+    /// `bench_sh_body`, and a stub `bench-cache` whose download always misses.
+    fn run_cache_data_script(bench_sh_body: &str, bucket: Option<&str>) -> ScriptRun {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        let calls = dir.path().join("cache_calls");
+        write_script(dir.path(), "bench.sh", bench_sh_body);
+        write_script(
+            &bin,
+            "bench-cache",
+            &format!(
+                "echo \"$1\" >> '{}'; [ \"$1\" = download ] && exit 1; exit 0",
+                calls.display()
+            ),
+        );
+
+        let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../runner/cache_data.sh");
+        let mut cmd = std::process::Command::new("bash");
+        cmd.arg(&script)
+            .args(["tpch", &dir.path().to_string_lossy()])
+            .env(
+                "PATH",
+                format!("{}:{}", bin.display(), std::env::var("PATH").unwrap()),
+            )
+            .env_remove("DATA_CACHE_BUCKET");
+        if let Some(bucket) = bucket {
+            cmd.env("DATA_CACHE_BUCKET", bucket);
+        }
+        let out = cmd.output().unwrap();
+        ScriptRun {
+            success: out.status.success(),
+            stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+            cache_calls: std::fs::read_to_string(&calls).unwrap_or_default(),
+        }
+    }
+
+    #[test]
+    fn cache_data_script_fails_on_unknown_benchmark() {
+        for bucket in [None, Some("bucket")] {
+            let run = run_cache_data_script(UNKNOWN_DATA_BENCH_SH, bucket);
+            assert!(!run.success, "bucket={bucket:?}: {}", run.stdout);
+            assert!(
+                run.stdout.contains("unknown benchmark 'tpch'"),
+                "{}",
+                run.stdout
+            );
+            assert!(!run.cache_calls.contains("upload"), "{}", run.cache_calls);
+        }
+    }
+
+    #[test]
+    fn cache_data_script_fails_on_generation_failure() {
+        for bucket in [None, Some("bucket")] {
+            let run =
+                run_cache_data_script("echo 'tpcgen-cli could not be found' >&2; exit 1", bucket);
+            assert!(!run.success, "bucket={bucket:?}");
+            assert!(!run.cache_calls.contains("upload"), "{}", run.cache_calls);
+        }
+    }
+
+    #[test]
+    fn cache_data_script_uploads_generated_data_on_miss() {
+        let run = run_cache_data_script("echo generated", Some("bucket"));
+        assert!(run.success, "{}", run.stdout);
+        assert!(run.stdout.contains("Cache MISS: tpch"), "{}", run.stdout);
+        assert_eq!(run.cache_calls, "download\nupload\n");
     }
 }

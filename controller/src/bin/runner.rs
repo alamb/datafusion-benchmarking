@@ -54,14 +54,30 @@ async fn main() {
         // step ("run multi_group_by (branch, criterion)"); the command's own
         // stderr, which says what actually went wrong, is further down it.
         error!(error = %format!("{e:#}"), "benchmark failed");
+        // The chain above carries the command's full output and can be long.
+        // Repeat the failed step on its own last, so a log tail (the
+        // controller's failure comment quotes one) still names it.
+        let step = failed_step(&e);
+        error!(step, "failed step");
         if runner_posts_failure_comment(&config.poster_mode, config.bench_type) {
-            post_error_comment(&config, &poster).await;
+            post_error_comment(&config, &poster, &step).await;
         }
         std::process::exit(1);
     }
 
     // Log sccache stats if enabled
     shell::log_sccache_stats().await;
+}
+
+/// One line naming what failed: the error's outermost context. An error with
+/// no context is a command's own message, whose output follows its first line.
+fn failed_step(e: &anyhow::Error) -> String {
+    e.to_string()
+        .lines()
+        .next()
+        .filter(|line| !line.trim().is_empty())
+        .unwrap_or("unknown step")
+        .to_string()
 }
 
 /// Proxy-mode runs are reconciled by the controller, which owns their
@@ -80,7 +96,10 @@ async fn run_benchmark(config: &RunnerConfig, poster: &CommentPoster) -> Result<
     }
 }
 
-async fn post_error_comment(config: &RunnerConfig, poster: &CommentPoster) {
+/// `step` is the error's outermost context, e.g. "data generation failed for
+/// tpch (`bench.sh data tpch`)", so the comment says which step failed rather
+/// than leaving the reader to infer it from the log tail.
+async fn post_error_comment(config: &RunnerConfig, poster: &CommentPoster, step: &str) {
     let tail = shell::tail_log(20).await;
 
     // A failure can happen before either checkout resolves, so there is no
@@ -93,7 +112,7 @@ async fn post_error_comment(config: &RunnerConfig, poster: &CommentPoster) {
 
     let footer = github::issues_footer(config.runner_repo_url.as_deref());
     let body = format!(
-        "Benchmark for [this request]({}) failed.\n\n\
+        "Benchmark for [this request]({}) failed: {step}\n\n\
          {config_block}\
          Last 20 lines of output:\n\
          <details><summary>Click to expand</summary>\n\n\
@@ -144,5 +163,21 @@ mod tests {
             &mode,
             BenchType::ArrowCriterion
         ));
+    }
+
+    #[test]
+    fn failed_step_is_the_outermost_context_on_one_line() {
+        let e = anyhow::anyhow!("bench.sh data tpch exited with code 1\nstdout:\nstderr:\nboom")
+            .context("data generation failed for tpch (`bench.sh data tpch`)");
+        assert_eq!(
+            failed_step(&e),
+            "data generation failed for tpch (`bench.sh data tpch`)"
+        );
+
+        let bare = anyhow::anyhow!("cargo exited with code 101\nstdout:\n...");
+        assert_eq!(failed_step(&bare), "cargo exited with code 101");
+
+        let empty = anyhow::anyhow!("");
+        assert_eq!(failed_step(&empty), "unknown step");
     }
 }

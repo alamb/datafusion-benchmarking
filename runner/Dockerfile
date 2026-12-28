@@ -3,7 +3,8 @@ FROM rust:1-bookworm AS tools
 
 RUN curl -L --proto '=https' --tlsv1.2 -sSf https://raw.githubusercontent.com/cargo-bins/cargo-binstall/main/install-from-binstall-release.sh | bash \
     && cargo binstall -y --no-symlinks --version 0.1.8 critcmp \
-    && cargo binstall -y --no-symlinks tpchgen-cli sccache
+    && cargo binstall -y --no-symlinks tpchgen-cli sccache \
+    && cargo binstall -y --no-symlinks --version ^4 tpcgen-cli
 
 # ── Stage 2: build bench-cache binary ──
 FROM rust:1-bookworm AS bench-cache
@@ -74,7 +75,10 @@ RUN uv pip install --system --break-system-packages pyarrow
 
 # Copy pre-built CLI tools from builder stages
 COPY --from=tools /usr/local/cargo/bin/critcmp /usr/local/cargo/bin/critcmp
+# DataFusion main's bench.sh generates TPC-H and TPC-DS data with tpcgen-cli
+# (apache/datafusion#28260). tpchgen-cli stays for older checkouts.
 COPY --from=tools /usr/local/cargo/bin/tpchgen-cli /usr/local/cargo/bin/tpchgen-cli
+COPY --from=tools /usr/local/cargo/bin/tpcgen-cli /usr/local/cargo/bin/tpcgen-cli
 COPY --from=tools /usr/local/cargo/bin/sccache /usr/local/cargo/bin/sccache
 COPY --from=bench-cache /build/target/release/bench-cache /usr/local/bin/bench-cache
 COPY --from=runner-builder /build/target/release/runner /usr/local/bin/runner
