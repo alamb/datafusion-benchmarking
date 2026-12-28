@@ -485,11 +485,11 @@ fn read_cpu_stat() -> Option<CpuStat> {
 ///
 /// The benchmark runs with `TMPDIR=<spill_dir>`, so everything in the process
 /// tree that writes temp files writes them here. That includes rustc, cc and
-/// the linker when the monitored command compiles (`cargo bench --bench sql`).
+/// the linker when the monitored command compiles.
 /// Only the top-level directories that a DataFusion `DiskManager` creates are
 /// counted:
-///   - `.tmp*`: `DiskManagerMode::OsTmpDirectory` (the default, which dfbench
-///     uses) calls `tempfile::tempdir()`, which uses the `.tmp` prefix.
+///   - `.tmp*`: `DiskManagerMode::OsTmpDirectory` (the default, which
+///     `benchmark_runner` uses) calls `tempfile::tempdir()`, which uses the `.tmp` prefix.
 ///   - `datafusion-*`: `DiskManagerMode::Directories` creates its directory
 ///     with the `datafusion-` prefix.
 ///
@@ -723,7 +723,7 @@ throttled_usec 0
         assert!(is_build_tool("ld.lld"));
         assert!(is_build_tool("build-script-build"));
         assert!(is_build_tool("build_script_build"));
-        assert!(!is_build_tool("dfbench"));
+        assert!(!is_build_tool("benchmark_runner"));
         assert!(!is_build_tool("sql-712c5e60f8")); // criterion bench binary
     }
 

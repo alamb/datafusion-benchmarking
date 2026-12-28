@@ -9,8 +9,7 @@
 //!   `cargo bench --bench <name> -- --save-baseline <side>`, enabling whatever
 //!   `required-features` that target declares.
 //! * Otherwise it is run through `bench.sh run <name>`. `bench.sh` itself runs
-//!   most suites through `benchmark_runner`, some through the Criterion SQL
-//!   harness (`wide_schema`, …) and the rest through `dfbench`.
+//!   its suites through `benchmark_runner`.
 //!
 //! Comparison is then driven by the artifacts each run actually produced, not
 //! by the benchmark name: `results/<side>/*.json` is diffed with
@@ -19,11 +18,8 @@
 //!
 //! `compare_detail` reports wall time only, so the same `results/<side>/*.json`
 //! are additionally read here for `pool_peak_bytes` — see
-//! [`pool_peak`](super::pool_peak). The Criterion SQL harness writes the same
-//! JSON, without timings, to `results/<side>/criterion/`, which
-//! `compare_detail` does not read, so its suites get pool peaks without a
-//! second timing table. Criterion `[[bench]]` targets write no such JSON, so
-//! they have no pool peaks.
+//! [`pool_peak`](super::pool_peak). Criterion `[[bench]]` targets write no such
+//! JSON, so they have no pool peaks.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -103,20 +99,20 @@ pub async fn run(config: &RunnerConfig, poster: &CommentPoster) -> Result<()> {
     let is_criterion = |bench: &str| bench_targets.contains_key(bench);
     let any_shell = requested.iter().any(|b| !is_criterion(b));
 
-    // The bench.sh suites run `dfbench` or `benchmark_runner` through
-    // `cargo run --release`. Building both up front keeps their compile time
-    // out of the monitored benchmark run. Skip entirely for Criterion-only runs.
+    // The bench.sh suites run `benchmark_runner` through `cargo run --release`.
+    // Building it up front keeps its compile time out of the monitored
+    // benchmark run. Skip entirely for Criterion-only runs.
     let builds = if any_shell {
-        info!("=== Compiling bench.sh binaries for PR branch and merge-base in parallel ===");
+        info!("=== Compiling benchmark_runner for PR branch and merge-base in parallel ===");
         let branch_build = shell::spawn_command(
             "cargo",
-            &bench_bin_build_args(&branch_dir.join("benchmarks")),
+            &["build", "--release", "--bin", interleave::BENCHMARK_RUNNER],
             &branch_dir.join("benchmarks"),
             "/tmp/branch_build.log",
         );
         let base_build = shell::spawn_command(
             "cargo",
-            &bench_bin_build_args(&base_dir.join("benchmarks")),
+            &["build", "--release", "--bin", interleave::BENCHMARK_RUNNER],
             &base_dir.join("benchmarks"),
             "/tmp/base_build.log",
         );
@@ -337,9 +333,8 @@ pub async fn run(config: &RunnerConfig, poster: &CommentPoster) -> Result<()> {
     }
 
     // Compare and post results, driven by the artifacts that were produced:
-    //   - results/*.json (dfbench suites) → `bench.sh compare` + `compare_detail`
-    //   - target/criterion baselines (Criterion targets + the bench.sh SQL
-    //     harness) → `critcmp`
+    //   - results/*.json (bench.sh suites) → `bench.sh compare` + `compare_detail`
+    //   - target/criterion baselines (Criterion targets) → `critcmp`
     let mut report = String::new();
 
     if any_shell && results_have_json(&bench_benchmarks, &base_results_name).await {
@@ -383,7 +378,7 @@ pub async fn run(config: &RunnerConfig, poster: &CommentPoster) -> Result<()> {
         report.push_str(&detail);
     }
 
-    // Criterion output (from either path) lands under <side>/target/criterion.
+    // A baseline run that failed partway still leaves results to compare.
     criterion_branch_ok = criterion_branch_ok || criterion_dir_present(&branch_dir).await;
     criterion_base_ok = criterion_base_ok || criterion_dir_present(&base_dir).await;
     if criterion_branch_ok {
@@ -620,7 +615,7 @@ async fn run_interleaved(
     bench_benchmarks: &Path,
 ) -> Result<std::result::Result<(Option<ResourceStats>, Vec<BenchPeaks>, Vec<BenchPeaks>), String>>
 {
-    let Some(suite) = interleave::suite(bench, bench_benchmarks).await? else {
+    let Some(suite) = interleave::suite(bench, bench_benchmarks) else {
         return Ok(Err(
             "the runner has no interleaved form of it (supported: `tpch`, `tpch10`, \
              `tpch_mem`, `tpch_mem10`, `clickbench_1`, `clickbench_partitioned`, \
@@ -631,15 +626,11 @@ async fn run_interleaved(
     let script = branch.dir.join("benchmarks/interleave.py");
     let base_bin_dir = base.dir.join("target/release");
     let branch_bin_dir = branch.dir.join("target/release");
-    let binary = match interleave::binary(&script, &suite, &base_bin_dir, &branch_bin_dir).await {
-        Ok(binary) => binary,
-        Err(reason) => return Ok(Err(reason)),
-    };
+    if let Err(reason) = interleave::check_support(&script, &base_bin_dir, &branch_bin_dir).await {
+        return Ok(Err(reason));
+    }
 
-    info!(
-        "** Running {bench} base and branch interleaved with {} **",
-        binary.name()
-    );
+    info!("** Running {bench} base and branch interleaved **");
     for side in [base, branch] {
         tokio::fs::create_dir_all(side.results_dir)
             .await
@@ -653,7 +644,6 @@ async fn run_interleaved(
         &script,
         options,
         &suite,
-        binary,
         &interleave::Side {
             bin_dir: &base_bin_dir,
             results_file: &base_file,
@@ -718,11 +708,6 @@ fn shell_side_env_args(
     let mut args: Vec<String> = vec![
         format!("DATAFUSION_DIR={}", side_dir.display()),
         format!("RESULTS_NAME={results_name}"),
-        // Suites that bench.sh runs through the Criterion SQL harness read
-        // SQL_CARGO_COMMAND; setting it unconditionally is harmless for the
-        // dfbench and benchmark_runner suites (which never read it) and saves a named
-        // baseline per side for the ones that do, so we can critcmp them.
-        format!("SQL_CARGO_COMMAND=cargo bench --bench sql -- --save-baseline {results_name}"),
     ];
     args.extend(extra_env.iter().cloned());
     // After `extra_env`, so a trigger cannot move the spill files away from
@@ -737,36 +722,18 @@ fn shell_side_env_args(
 /// `TMPDIR=<spill_dir>` for the benchmark process, so its spill files land in
 /// the directory the monitor samples for "Peak spill".
 ///
-/// dfbench and the Criterion SQL harness build their runtime with
+/// `benchmark_runner` builds its runtime with
 /// `DiskManagerBuilder::default()`, which creates its spill directory under
 /// `std::env::temp_dir()`, that is `$TMPDIR` or `/tmp`. No DataFusion binary
 /// reads a `DATAFUSION_RUNTIME_TEMP_DIRECTORY` env var (runtime settings are
 /// not part of `ConfigOptions::from_env`), so `TMPDIR` is the only knob that
 /// works for every binary `bench.sh` starts.
 ///
-/// Compilers that run inside the monitored command (`cargo bench --bench sql`)
-/// also write to `$TMPDIR`. The monitor only counts DataFusion's own spill
-/// directories, so that does not inflate the figure (see
-/// `monitor::spill_size`).
+/// Compilers that run inside the monitored command also write to `$TMPDIR`. The
+/// monitor only counts DataFusion's own spill directories, so that does not
+/// inflate the figure (see `monitor::spill_size`).
 fn spill_tmpdir_arg(spill_dir: &Path) -> String {
     format!("TMPDIR={}", spill_dir.display())
-}
-
-/// The binaries `bench.sh` runs, in the order the runner builds them.
-const BENCH_BINS: [&str; 2] = ["dfbench", "benchmark_runner"];
-
-/// `cargo build` args for every [`BENCH_BINS`] entry that `benchmarks_dir`
-/// has a source file for. An old merge-base lacks `benchmark_runner`, and
-/// upstream plans to delete `dfbench`, so naming a missing bin would fail the
-/// whole build. With neither bin present, the args build the default targets.
-fn bench_bin_build_args(benchmarks_dir: &Path) -> Vec<&'static str> {
-    let mut args = vec!["build", "--release"];
-    for bin in BENCH_BINS {
-        if benchmarks_dir.join(format!("src/bin/{bin}.rs")).exists() {
-            args.extend(["--bin", bin]);
-        }
-    }
-    args
 }
 
 /// Datasets a Criterion bench target needs generated before it can run.
@@ -828,7 +795,7 @@ async fn criterion_dir_present(side_dir: &Path) -> bool {
         .unwrap_or(false)
 }
 
-/// Whether the base side produced any `results/<name>/*.json` (dfbench suites).
+/// Whether the base side produced any `results/<name>/*.json` (bench.sh suites).
 async fn results_have_json(bench_benchmarks: &Path, results_name: &str) -> bool {
     let dir = bench_benchmarks.join("results").join(results_name);
     let Ok(mut entries) = tokio::fs::read_dir(&dir).await else {
@@ -1084,7 +1051,7 @@ mod tests {
         let json = r#"{
             "packages": [
                 {"targets": [
-                    {"name": "dfbench", "kind": ["bin"]},
+                    {"name": "benchmark_runner", "kind": ["bin"]},
                     {"name": "sql_planner", "kind": ["bench"]},
                     {"name": "sql", "kind": ["bench"]},
                     {"name": "datafusion-benchmarks", "kind": ["lib"]}
@@ -1094,7 +1061,7 @@ mod tests {
         let targets = parse_bench_targets(json);
         assert!(targets.contains_key("sql_planner"));
         assert!(targets.contains_key("sql"));
-        assert!(!targets.contains_key("dfbench"));
+        assert!(!targets.contains_key("benchmark_runner"));
         assert!(!targets.contains_key("datafusion-benchmarks"));
     }
 
@@ -1194,10 +1161,6 @@ mod tests {
             last_assignment(&args, "CARGO_BUILD_JOBS").as_deref(),
             Some("5")
         );
-        assert_eq!(
-            last_assignment(&args, "SQL_CARGO_COMMAND").as_deref(),
-            Some("cargo bench --bench sql -- --save-baseline HEAD")
-        );
         assert_eq!(last_assignment(&args, "RUST_LOG").as_deref(), Some("debug"));
     }
 
@@ -1247,33 +1210,6 @@ mod tests {
         assert_eq!(
             last_assignment(&args, "DATAFUSION_RUNTIME_TEMP_DIRECTORY"),
             None
-        );
-    }
-
-    #[test]
-    fn bench_bin_build_args_skips_missing_bins() {
-        let dir = tempfile::tempdir().unwrap();
-        assert_eq!(bench_bin_build_args(dir.path()), ["build", "--release"]);
-
-        let bin_dir = dir.path().join("src/bin");
-        std::fs::create_dir_all(&bin_dir).unwrap();
-        std::fs::write(bin_dir.join("benchmark_runner.rs"), "").unwrap();
-        assert_eq!(
-            bench_bin_build_args(dir.path()),
-            ["build", "--release", "--bin", "benchmark_runner"]
-        );
-
-        std::fs::write(bin_dir.join("dfbench.rs"), "").unwrap();
-        assert_eq!(
-            bench_bin_build_args(dir.path()),
-            [
-                "build",
-                "--release",
-                "--bin",
-                "dfbench",
-                "--bin",
-                "benchmark_runner"
-            ]
         );
     }
 

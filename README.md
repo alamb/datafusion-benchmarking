@@ -166,7 +166,7 @@ env:
   INTERLEAVE_MAX_TIME: "60"
 ```
 
-For each query, the script starts a fresh baseline and changed `benchmark_runner` (or `dfbench`) process. It alternates single iterations between them in ABBA order through `--lockstep-in` / `--lockstep-out`. Each side writes its usual results JSON, so the comparison tables are the same as in a sequential run.
+For each query, the script starts a fresh baseline and changed `benchmark_runner` process. It alternates single iterations between them in ABBA order through `--lockstep-in` / `--lockstep-out`. Each side writes its usual results JSON, so the comparison tables are the same as in a sequential run.
 
 | Variable | Default | Meaning |
 |---|---|---|
@@ -174,7 +174,7 @@ For each query, the script starts a fresh baseline and changed `benchmark_runner
 | `INTERLEAVE_ITERATIONS` | `10` | `--iterations`: the minimum number of pairs per query. |
 | `INTERLEAVE_MAX_TIME` | unset | `--max-time`: the seconds per query, summed over both sides. With it, a query stops early once the ratio is precise enough. |
 
-Interleave mode covers `tpch`, `tpch10`, `tpch_mem`, `tpch_mem10`, `clickbench_1`, `clickbench_partitioned`, `clickbench_pushdown` and `clickbench_extended`. It also needs `benchmarks/interleave.py` in the changed checkout, and a binary on both sides that accepts `--lockstep-in`. The runner uses `benchmark_runner`, which `bench.sh` runs for these suites, when both sides support it, and falls back to `dfbench` for older checkouts. Any other benchmark, or a run where neither binary supports it on both sides, runs sequentially.
+Interleave mode covers `tpch`, `tpch10`, `tpch_mem`, `tpch_mem10`, `clickbench_1`, `clickbench_partitioned`, `clickbench_pushdown` and `clickbench_extended`. It also needs `benchmarks/interleave.py` in the changed checkout, and a `benchmark_runner` on both sides that accepts `--lockstep-in`. Any other benchmark, or a run where one side lacks that support, runs sequentially.
 
 The result comment has a **Mode:** line. It says which mode ran and lists each benchmark that fell back to a sequential run, with the reason. The resource usage of an interleaved run covers both sides together, because both processes run at the same time.
 
@@ -211,7 +211,7 @@ The pod that ran is reported in each result comment: the **Instance:** line show
 
 ### Forced build settings
 
-DataFusion's release profile sets `lto = true` and `codegen-units = 1`, and the bench profile inherits it. A fat-LTO link peaks at 13-15 GB. `cargo bench --bench sql`, which runs the bench.sh SQL suites, links 7 binaries, so parallel links exceeded the 65 GiB pod limit and the pod was OOM-killed before any query ran. The runner pre-builds `dfbench` and `benchmark_runner` for both sides at once, so up to four of these links run together.
+DataFusion's release profile sets `lto = true` and `codegen-units = 1`, and the bench profile inherits it. A fat-LTO link peaks at 13-15 GB. The runner pre-builds `benchmark_runner` for both sides at once, and `cargo bench` on a target in the `benchmarks` crate also links that crate's binaries. Parallel fat links can exceed the 65 GiB pod limit, and the pod is then OOM-killed before any query runs.
 
 The runner therefore forces these settings on every cargo build it starts, on both sides:
 
@@ -277,17 +277,14 @@ Without a limit nothing is recorded, and the section is omitted rather than
 reported as zero. The same applies per side — comparing against a baseline that
 predates #23985 renders that column as `n/a` with a note saying why.
 
-Only benchmarks that write a results JSON have pool peaks. The `benchmark_runner` and `dfbench` suites, which include TPC-H and ClickBench, always do. The suites that `bench.sh` runs through the Criterion SQL harness (`cargo bench --bench sql`, e.g. `spill_views`, `wide_schema`, `predicate_eval`) do since [apache/datafusion#25644](https://github.com/apache/datafusion/pull/25644): the harness writes the same JSON, without timings, to `results/<side>/criterion/`, where `bench.sh compare` does not read it, so the Criterion timings still come only from `critcmp`. A suite that sets its own limit in SQL (`spill_views` does) records under that limit even without `DATAFUSION_RUNTIME_MEMORY_LIMIT`.
+Only benchmarks that write a results JSON have pool peaks. The `bench.sh` suites always do. A suite that sets its own limit in SQL (`spill_views` does) records under that limit even without `DATAFUSION_RUNTIME_MEMORY_LIMIT`.
 
-The runner takes `bench.sh` from `main` but runs each side's own harness, so a side that predates that change writes no file for these suites. Criterion bench targets never write one. When you set a memory limit and neither side wrote a file for a benchmark, the section names it in a note, so you can tell "not available for this benchmark" from "nothing recorded". When only one side wrote a file, that side's column is `n/a` with a note that says why. The runner identifies these cases by the missing results JSON, not by a list of names.
+Criterion bench targets never write a results JSON. When you set a memory limit, the section names them in a note, so you can tell "not available for this benchmark" from "nothing recorded". The runner identifies them by the missing results JSON, not by a list of names.
 
 This is measurement only. Nothing asserts a relationship between what the pool
 accounts for and what the process actually allocates; operators deliberately
 leave in-flight batches untracked, so the gap between the two is expected and is
 not gated on.
-
-Criterion `[[bench]]` targets that the runner starts directly have no results
-JSON and are absent from the section.
 
 ### View the queue
 
@@ -361,7 +358,7 @@ controller/                Rust controller crate
   migrations/              SQLite schema
     runner/
       monitor.rs           Peak/avg RSS, CPU and spill sampling per benchmark invocation
-      pool_peak.rs         Per-query `pool_peak_bytes` from the results JSON (benchmark_runner, dfbench and SQL-harness suites)
+      pool_peak.rs         Per-query `pool_peak_bytes` from the results JSON (bench.sh suites)
       interleave.rs        `BENCH_MODE: interleave`: ABBA base/branch runs through `interleave.py`
 runner/                    Benchmark runner container (builds project, runs benchmarks, posts results)
 queries/                   SQL query files for ClickBench

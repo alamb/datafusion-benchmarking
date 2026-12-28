@@ -1,11 +1,11 @@
 //! Build settings the runner forces on every cargo build it starts.
 //!
-//! `cargo bench --bench sql` links 7 binaries under the bench profile, which
-//! inherits DataFusion's release profile (`lto = true`, `codegen-units = 1`).
-//! Each fat-LTO link peaks at 13-15 GB, so parallel links exceeded the 65 GiB
-//! pod and it was OOM-killed before any query ran. The pre-built `dfbench` and
-//! `benchmark_runner`, which build for both sides at once, link at the same
-//! cost.
+//! DataFusion's release profile sets `lto = true` and `codegen-units = 1`, and
+//! the bench profile inherits it. Each fat-LTO link peaks at 13-15 GB. The
+//! runner pre-builds `benchmark_runner` for both sides at once, and `cargo
+//! bench` on a target in the `benchmarks` crate also links that crate's
+//! binaries. Uncapped parallel fat links can exceed the 65 GiB pod, which is
+//! then OOM-killed before any query runs.
 //!
 //! Thin LTO peaks at ~5 GB per link and measured within ±1-2% of fat LTO at
 //! run time (`off` was ~5% slower, so it is not used). Both sides of a
