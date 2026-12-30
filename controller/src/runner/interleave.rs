@@ -1,17 +1,18 @@
 //! Interleaved base/branch runs through DataFusion's `benchmarks/interleave.py`.
 //!
-//! The default run measures every iteration of the base, then every iteration
-//! of the branch. A slow period on the node then lands on one side only. In
-//! interleave mode the runner starts a fresh base and branch process per
-//! query, and `interleave.py` alternates single iterations between them in
-//! ABBA order through `--lockstep-in` / `--lockstep-out`. Each side still
-//! writes its usual `-o` JSON, so `bench.sh compare` reads the result as usual.
+//! This is the default mode. A sequential run measures every iteration of the
+//! base, then every iteration of the branch, so a slow period on the node lands
+//! on one side only. In interleave mode the runner starts one base and one
+//! branch process per benchmark, and `interleave.py` alternates single
+//! iterations between them in ABBA order through `--lockstep-in` /
+//! `--lockstep-out`. Each side still writes its usual `-o` JSON, so
+//! `bench.sh compare` reads the result as usual.
 //!
-//! A trigger comment selects the mode through its shared `env:` block:
+//! A trigger comment controls the mode through its shared `env:` block:
 //!
 //! | Variable | Default | Meaning |
 //! |---|---|---|
-//! | `BENCH_MODE` | `sequential` | `sequential` or `interleave` |
+//! | `BENCH_MODE` | `interleave` | `sequential` or `interleave` |
 //! | `INTERLEAVE_ITERATIONS` | `ITERATIONS`, else `10` | `--iterations`: minimum pairs per query |
 //! | `INTERLEAVE_MAX_TIME` | twice `MAX_TIME`, else unset | `--max-time`: seconds per query, both sides |
 //!
@@ -54,15 +55,15 @@ pub struct InterleaveOptions {
 
 /// Read the mode from the trigger's shared `env:` block.
 ///
-/// A bad value is an error rather than a silent sequential run, because the
-/// person who asked for interleaving would otherwise read sequential numbers.
+/// A bad value is an error rather than a silent fallback, because the person
+/// who set it would otherwise misread how the numbers were measured.
 pub fn bench_mode(shared_env: &HashMap<String, String>) -> Result<BenchMode> {
     let mode = shared_env
         .get(MODE_VAR)
         .map(|m| m.trim().to_ascii_lowercase());
     match mode.as_deref() {
-        None | Some("") | Some("sequential") => Ok(BenchMode::Sequential),
-        Some("interleave") | Some("interleaved") => {
+        Some("sequential") => Ok(BenchMode::Sequential),
+        None | Some("") | Some("interleave") | Some("interleaved") => {
             let iterations = match iterations(shared_env, ITERATIONS_VAR)? {
                 Some(n) => n,
                 None => {
@@ -293,7 +294,7 @@ fn shell_quote(word: &str) -> String {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Outcome {
     Interleaved,
-    /// Interleave mode was requested, but this benchmark ran sequentially.
+    /// The mode was interleave, but this benchmark ran sequentially.
     Sequential {
         reason: String,
     },
@@ -302,21 +303,12 @@ pub enum Outcome {
 /// The result comment's line on the mode, plus a note for each benchmark that
 /// could not interleave.
 pub fn mode_section(mode: &BenchMode, outcomes: &[(String, Outcome)]) -> String {
+    const SEQUENTIAL: &str =
+        "**Mode:** sequential (all base iterations, then all branch iterations)\n\n";
     let options = match mode {
-        BenchMode::Sequential => {
-            return "**Mode:** sequential (all base iterations, then all branch iterations)\n\n"
-                .into();
-        }
+        BenchMode::Sequential => return SEQUENTIAL.into(),
         BenchMode::Interleave(options) => options,
     };
-    let mut limits = format!("at least {} pairs per query", options.iterations);
-    if let Some(max_time) = options.max_time {
-        limits.push_str(&format!(", up to {max_time}s per query"));
-    }
-    let mut section = format!(
-        "**Mode:** interleaved (`interleave.py`: base and branch alternate single \
-         iterations ABBA in a fresh process pair per query, {limits})\n\n"
-    );
     let fallbacks: Vec<_> = outcomes
         .iter()
         .filter_map(|(bench, outcome)| match outcome {
@@ -324,8 +316,25 @@ pub fn mode_section(mode: &BenchMode, outcomes: &[(String, Outcome)]) -> String 
             Outcome::Interleaved => None,
         })
         .collect();
+    let none_interleaved = fallbacks.len() == outcomes.len();
+    let mut section = if none_interleaved {
+        SEQUENTIAL.to_string()
+    } else {
+        let mut limits = format!("at least {} pairs per query", options.iterations);
+        if let Some(max_time) = options.max_time {
+            limits.push_str(&format!(", up to {max_time}s per query"));
+        }
+        format!(
+            "**Mode:** interleaved (`interleave.py`: one base and one branch process \
+             per benchmark alternate single iterations ABBA, {limits})\n\n"
+        )
+    };
     if !fallbacks.is_empty() {
-        section.push_str("These benchmarks ran **sequentially** instead:\n\n");
+        section.push_str(if none_interleaved {
+            "Interleaving was not possible:\n\n"
+        } else {
+            "These benchmarks ran **sequentially** instead:\n\n"
+        });
         for (bench, reason) in fallbacks {
             section.push_str(&format!("- `{bench}`: {reason}\n"));
         }
@@ -352,8 +361,7 @@ mod tests {
     }
 
     #[test]
-    fn mode_defaults_to_sequential() {
-        assert_eq!(bench_mode(&env(&[])).unwrap(), BenchMode::Sequential);
+    fn mode_sequential_is_opt_in() {
         assert_eq!(
             bench_mode(&env(&[(MODE_VAR, "sequential")])).unwrap(),
             BenchMode::Sequential
@@ -362,13 +370,19 @@ mod tests {
 
     #[test]
     fn mode_interleave_with_defaults_and_overrides() {
-        assert_eq!(
-            bench_mode(&env(&[(MODE_VAR, "interleave")])).unwrap(),
-            BenchMode::Interleave(InterleaveOptions {
-                iterations: 10,
-                max_time: None
-            })
-        );
+        for vars in [
+            &[][..],
+            &[(MODE_VAR, "interleave")],
+            &[("ITERATIONS", ""), ("MAX_TIME", "")],
+        ] {
+            assert_eq!(
+                bench_mode(&env(vars)).unwrap(),
+                BenchMode::Interleave(InterleaveOptions {
+                    iterations: 10,
+                    max_time: None
+                })
+            );
+        }
         assert_eq!(
             bench_mode(&env(&[
                 (MODE_VAR, "Interleave"),
@@ -385,11 +399,7 @@ mod tests {
 
     #[test]
     fn bench_sh_limits_apply_unless_overridden() {
-        let bench_sh = [
-            (MODE_VAR, "interleave"),
-            ("ITERATIONS", "4"),
-            ("MAX_TIME", "15"),
-        ];
+        let bench_sh = [("ITERATIONS", "4"), ("MAX_TIME", "15")];
         assert_eq!(
             bench_mode(&env(&bench_sh)).unwrap(),
             BenchMode::Interleave(InterleaveOptions {
@@ -399,7 +409,7 @@ mod tests {
         );
         let overrides = [(ITERATIONS_VAR, "6"), (MAX_TIME_VAR, "20")];
         assert_eq!(
-            bench_mode(&env(&[&bench_sh[..], &overrides].concat())).unwrap(),
+            bench_mode(&env(&[bench_sh, overrides].concat())).unwrap(),
             BenchMode::Interleave(InterleaveOptions {
                 iterations: 6,
                 max_time: Some(20.0)
@@ -626,5 +636,17 @@ mod tests {
             "ran **sequentially** instead:\n\n- `tpcds`: the runner has no interleaved form of it\n"
         ));
         assert!(!mixed.contains("`tpch`"));
+
+        let none = mode_section(
+            &mode,
+            &[(
+                "sql".into(),
+                Outcome::Sequential {
+                    reason: "no".into(),
+                },
+            )],
+        );
+        assert!(none.starts_with("**Mode:** sequential"));
+        assert!(none.ends_with("Interleaving was not possible:\n\n- `sql`: no\n\n"));
     }
 }
