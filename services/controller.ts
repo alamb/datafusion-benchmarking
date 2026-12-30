@@ -200,7 +200,7 @@ export const controllerStatefulSet = new k8s.apps.v1.StatefulSet("benchmark-cont
                 "Fokko", "kunalsinghdadhwal", "grtlr", "codephage2020", "asubiotto",
                 "Rich-T-kid", "avantgardnerio", "jayzhan211",
                 "gruuya",
-                "andygrove",
+                "andygrove", "AdamGS",
               ],
               // No benchmark allowlist: any requested name is scheduled and
               // resolved on the runner. `kind` selects how the repo runs
