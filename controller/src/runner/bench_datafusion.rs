@@ -21,7 +21,7 @@
 //! [`pool_peak`](super::pool_peak). Criterion `[[bench]]` targets write no such
 //! JSON, so they have no pool peaks.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
@@ -303,7 +303,16 @@ pub async fn run(config: &RunnerConfig, poster: &CommentPoster) -> Result<()> {
             extra_env: &changed_extra_env,
         };
         if let BenchMode::Interleave(options) = &mode {
-            match run_interleaved(bench, options, &base, &branch, &bench_benchmarks).await? {
+            match run_interleaved(
+                bench,
+                options,
+                &config.shared_env_vars,
+                &base,
+                &branch,
+                &bench_benchmarks,
+            )
+            .await?
+            {
                 Ok((stats, new_base_peaks, new_branch_peaks)) => {
                     outcomes.push((bench.clone(), interleave::Outcome::Interleaved));
                     base_peaks.extend(new_base_peaks);
@@ -610,6 +619,7 @@ async fn run_shell_bench(
 async fn run_interleaved(
     bench: &str,
     options: &InterleaveOptions,
+    shared_env: &HashMap<String, String>,
     base: &ShellSide<'_>,
     branch: &ShellSide<'_>,
     bench_benchmarks: &Path,
@@ -647,11 +657,13 @@ async fn run_interleaved(
         &interleave::Side {
             bin_dir: &base_bin_dir,
             results_file: &base_file,
+            shared_env,
             extra_env: base.extra_env,
         },
         &interleave::Side {
             bin_dir: &branch_bin_dir,
             results_file: &branch_file,
+            shared_env,
             extra_env: branch.extra_env,
         },
         bench_benchmarks,

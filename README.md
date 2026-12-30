@@ -171,8 +171,10 @@ For each query, the script starts a fresh baseline and changed `benchmark_runner
 | Variable | Default | Meaning |
 |---|---|---|
 | `BENCH_MODE` | `sequential` | `sequential` or `interleave`. Any other value fails the job. |
-| `INTERLEAVE_ITERATIONS` | `10` | `--iterations`: the minimum number of pairs per query. |
-| `INTERLEAVE_MAX_TIME` | unset | `--max-time`: the seconds per query, summed over both sides. With it, a query stops early once the ratio is precise enough. |
+| `INTERLEAVE_ITERATIONS` | `ITERATIONS`, else `10` | `--iterations`: the minimum number of pairs per query. |
+| `INTERLEAVE_MAX_TIME` | twice `MAX_TIME`, else unset | `--max-time`: the seconds per query, summed over both sides. With it, a query stops early once the ratio is precise enough. |
+
+`QUERY` and `SIMULATE_LATENCY` work as in a sequential run.
 
 Interleave mode covers `tpch`, `tpch10`, `tpch_mem`, `tpch_mem10`, `clickbench_1`, `clickbench_partitioned`, `clickbench_pushdown` and `clickbench_extended`. It also needs `benchmarks/interleave.py` in the changed checkout, and a `benchmark_runner` on both sides that accepts `--lockstep-in`. Any other benchmark, or a run where one side lacks that support, runs sequentially.
 

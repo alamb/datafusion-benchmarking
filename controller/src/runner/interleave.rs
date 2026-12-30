@@ -12,8 +12,8 @@
 //! | Variable | Default | Meaning |
 //! |---|---|---|
 //! | `BENCH_MODE` | `sequential` | `sequential` or `interleave` |
-//! | `INTERLEAVE_ITERATIONS` | `10` | `--iterations`: minimum pairs per query |
-//! | `INTERLEAVE_MAX_TIME` | unset | `--max-time`: seconds per query, both sides |
+//! | `INTERLEAVE_ITERATIONS` | `ITERATIONS`, else `10` | `--iterations`: minimum pairs per query |
+//! | `INTERLEAVE_MAX_TIME` | twice `MAX_TIME`, else unset | `--max-time`: seconds per query, both sides |
 //!
 //! Interleave mode needs `interleave.py` in the branch checkout and a
 //! `benchmark_runner` that accepts `--lockstep-in` on both sides (see
@@ -32,6 +32,10 @@ use crate::runner::shell;
 pub const MODE_VAR: &str = "BENCH_MODE";
 pub const ITERATIONS_VAR: &str = "INTERLEAVE_ITERATIONS";
 pub const MAX_TIME_VAR: &str = "INTERLEAVE_MAX_TIME";
+/// The `bench.sh` settings for a sequential run. They apply to an interleaved
+/// run too, unless the `INTERLEAVE_*` variable is set.
+const BENCH_SH_ITERATIONS_VAR: &str = "ITERATIONS";
+const BENCH_SH_MAX_TIME_VAR: &str = "MAX_TIME";
 
 const DEFAULT_ITERATIONS: u32 = 10;
 
@@ -59,19 +63,16 @@ pub fn bench_mode(shared_env: &HashMap<String, String>) -> Result<BenchMode> {
     match mode.as_deref() {
         None | Some("") | Some("sequential") => Ok(BenchMode::Sequential),
         Some("interleave") | Some("interleaved") => {
-            let iterations = match shared_env.get(ITERATIONS_VAR) {
-                None => DEFAULT_ITERATIONS,
-                Some(v) => match v.trim().parse::<u32>() {
-                    Ok(n) if n >= 1 => n,
-                    _ => bail!("{ITERATIONS_VAR} must be a whole number of at least 1, got {v:?}"),
-                },
+            let iterations = match iterations(shared_env, ITERATIONS_VAR)? {
+                Some(n) => n,
+                None => {
+                    iterations(shared_env, BENCH_SH_ITERATIONS_VAR)?.unwrap_or(DEFAULT_ITERATIONS)
+                }
             };
-            let max_time = match shared_env.get(MAX_TIME_VAR) {
-                None => None,
-                Some(v) => match v.trim().parse::<f64>() {
-                    Ok(t) if t > 0.0 && t.is_finite() => Some(t),
-                    _ => bail!("{MAX_TIME_VAR} must be a number of seconds above 0, got {v:?}"),
-                },
+            let max_time = match seconds(shared_env, MAX_TIME_VAR)? {
+                Some(t) => Some(t),
+                // `MAX_TIME` limits one side. `--max-time` limits the sum of both.
+                None => seconds(shared_env, BENCH_SH_MAX_TIME_VAR)?.map(|t| t * 2.0),
             };
             Ok(BenchMode::Interleave(InterleaveOptions {
                 iterations,
@@ -79,6 +80,27 @@ pub fn bench_mode(shared_env: &HashMap<String, String>) -> Result<BenchMode> {
             }))
         }
         Some(other) => bail!("{MODE_VAR} must be `sequential` or `interleave`, got {other:?}"),
+    }
+}
+
+/// `bench.sh` treats an empty variable as unset, so both parsers do too.
+fn iterations(env: &HashMap<String, String>, var: &str) -> Result<Option<u32>> {
+    match env.get(var).map(|v| v.trim()) {
+        None | Some("") => Ok(None),
+        Some(v) => match v.parse::<u32>() {
+            Ok(n) if n >= 1 => Ok(Some(n)),
+            _ => bail!("{var} must be a whole number of at least 1, got {v:?}"),
+        },
+    }
+}
+
+fn seconds(env: &HashMap<String, String>, var: &str) -> Result<Option<f64>> {
+    match env.get(var).map(|v| v.trim()) {
+        None | Some("") => Ok(None),
+        Some(v) => match v.parse::<f64>() {
+            Ok(t) if t > 0.0 && t.is_finite() => Ok(Some(t)),
+            _ => bail!("{var} must be a number of seconds above 0, got {v:?}"),
+        },
     }
 }
 
@@ -147,6 +169,8 @@ pub struct Side<'a> {
     /// (`target/release`).
     pub bin_dir: &'a Path,
     pub results_file: &'a Path,
+    /// The trigger's shared vars. The process inherits them from the pod.
+    pub shared_env: &'a HashMap<String, String>,
     pub extra_env: &'a [String],
 }
 
@@ -223,11 +247,33 @@ fn side_command(suite: &Suite, side: &Side<'_>, spill_dir: &Path) -> String {
     words.push(path_arg(&side.bin_dir.join(BENCHMARK_RUNNER)));
     words.extend(suite.args.iter().cloned());
     words.extend(["-o".into(), path_arg(side.results_file)]);
+    words.extend(bench_sh_flags(side.shared_env, side.extra_env));
     words
         .iter()
         .map(|w| shell_quote(w))
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+/// The flags `bench.sh` derives from env vars that `benchmark_runner` does not
+/// read itself. It does read `BENCH_QUERY` and `BENCH_SUBGROUP`.
+fn bench_sh_flags(shared_env: &HashMap<String, String>, extra_env: &[String]) -> Vec<String> {
+    // A per-side var overrides the shared one.
+    let value = |key: &str| {
+        extra_env
+            .iter()
+            .find_map(|a| a.split_once('=').filter(|(k, _)| *k == key))
+            .map(|(_, v)| v)
+            .or_else(|| shared_env.get(key).map(String::as_str))
+    };
+    let mut flags = Vec::new();
+    if let Some(query) = value("QUERY").filter(|q| !q.is_empty()) {
+        flags.extend(["--query".into(), query.into()]);
+    }
+    if value("SIMULATE_LATENCY") == Some("true") {
+        flags.push("--simulate-latency".into());
+    }
+    flags
 }
 
 /// Quote `word` for Python's `shlex.split`.
@@ -335,6 +381,41 @@ mod tests {
                 max_time: Some(30.0)
             })
         );
+    }
+
+    #[test]
+    fn bench_sh_limits_apply_unless_overridden() {
+        let bench_sh = [
+            (MODE_VAR, "interleave"),
+            ("ITERATIONS", "4"),
+            ("MAX_TIME", "15"),
+        ];
+        assert_eq!(
+            bench_mode(&env(&bench_sh)).unwrap(),
+            BenchMode::Interleave(InterleaveOptions {
+                iterations: 4,
+                max_time: Some(30.0)
+            })
+        );
+        let overrides = [(ITERATIONS_VAR, "6"), (MAX_TIME_VAR, "20")];
+        assert_eq!(
+            bench_mode(&env(&[&bench_sh[..], &overrides].concat())).unwrap(),
+            BenchMode::Interleave(InterleaveOptions {
+                iterations: 6,
+                max_time: Some(20.0)
+            })
+        );
+    }
+
+    #[test]
+    fn bench_sh_flags_read_shared_and_per_side_vars() {
+        let flags = |shared: &[(&str, &str)], side: &[&str]| {
+            bench_sh_flags(&env(shared), &words(side)).join(" ")
+        };
+        assert_eq!(flags(&[("SIMULATE_LATENCY", "false")], &["A=b"]), "");
+        let shared = [("QUERY", "3"), ("SIMULATE_LATENCY", "true")];
+        assert_eq!(flags(&shared, &[]), "--query 3 --simulate-latency");
+        assert_eq!(flags(&shared, &["QUERY=7"]), "--query 7 --simulate-latency");
     }
 
     #[test]
@@ -456,16 +537,19 @@ mod tests {
             args: words(&["tpch", "--path", "/b/data"]),
             results_filename: "tpch_sf1.json".into(),
         };
+        let shared_env = env(&[("SIMULATE_LATENCY", "true")]);
         let base_env = vec!["DATAFUSION_RUNTIME_MEMORY_LIMIT=1G".to_string()];
-        let branch_env = vec!["RUST_LOG=a b".to_string()];
+        let branch_env = vec!["RUST_LOG=a b".to_string(), "QUERY=3".to_string()];
         let base = Side {
             bin_dir: Path::new("/base/target/release"),
             results_file: Path::new("/b/results/HEAD/tpch_sf1.json"),
+            shared_env: &shared_env,
             extra_env: &base_env,
         };
         let branch = Side {
             bin_dir: Path::new("/br/target/release"),
             results_file: Path::new("/b/results/my-branch/tpch_sf1.json"),
+            shared_env: &shared_env,
             extra_env: &branch_env,
         };
         let options = InterleaveOptions {
@@ -495,11 +579,11 @@ mod tests {
                 "--baseline",
                 "env DATAFUSION_RUNTIME_MEMORY_LIMIT=1G SUITE_SETTING=on TMPDIR=/spill \
                  /base/target/release/benchmark_runner tpch --path /b/data \
-                 -o /b/results/HEAD/tpch_sf1.json",
+                 -o /b/results/HEAD/tpch_sf1.json --simulate-latency",
                 "--branch",
-                "env 'RUST_LOG=a b' SUITE_SETTING=on TMPDIR=/spill \
+                "env 'RUST_LOG=a b' QUERY=3 SUITE_SETTING=on TMPDIR=/spill \
                  /br/target/release/benchmark_runner tpch --path /b/data \
-                 -o /b/results/my-branch/tpch_sf1.json",
+                 -o /b/results/my-branch/tpch_sf1.json --query 3 --simulate-latency",
             ]
         );
         assert_eq!(run.cwd, Path::new("/b"));
